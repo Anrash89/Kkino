@@ -22,7 +22,7 @@ from typing import Optional, Tuple, List, Literal, Iterable
 import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import Message
 from dotenv import load_dotenv
 
 # Логи в stdout
@@ -41,7 +41,7 @@ if not KINOPOISK_DEV_TOKEN:
 
 # --------- Константы ---------
 HEADERS_API = {
-    "User-Agent": "Mozilla/5.0 (compatible; Kkino/1.5)",
+    "User-Agent": "Mozilla/5.0 (compatible; Kkino/1.6)",
     "X-API-KEY": KINOPOISK_DEV_TOKEN,
 }
 
@@ -267,27 +267,25 @@ def build_caption(details: dict, kind: Kind) -> str:
     if genres: lines.append(f"Жанры: {genres}")
     return "\n".join(lines)
 
-def watch_keyboard(kp_id: int, kind: Kind, parts: Iterable[TitleCandidate] = ()) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="▶ Смотреть", url=watch_url(kp_id, kind))]]
+
+def format_parts(parts: Iterable[TitleCandidate]) -> str:
+    blocks = []
     for part in parts:
-        if len(rows) >= 15:
+        if len(blocks) == 14:
             break
         suffix = f" ({part.year})" if part.year else ""
-        name = part.name
-        room = 46 - len(suffix)
-        if len(name) > room:
-            name = name[:room - 1].rstrip() + "…"
-        rows.append([InlineKeyboardButton(
-            text=f"▶ {name}{suffix}", url=watch_url(part.kp_id, part.kind)
-        )])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        name = part.name if len(part.name) <= 90 else part.name[:89].rstrip() + "…"
+        blocks.append(f"{name}{suffix}\n{watch_url(part.kp_id, part.kind)}")
+    if not blocks:
+        return ""
+    return "Другие части\n\n" + "\n\n".join(blocks)
 
 
 @dataclass(frozen=True)
 class Card:
     poster: Optional[str]
     caption: str
-    keyboard: InlineKeyboardMarkup
+    parts_text: str
 
 
 # В памяти процесса хранятся только готовые карточки, без сообщений и ID чатов.
@@ -326,8 +324,8 @@ async def lookup(title: str, year: Optional[int], hint: Optional[Kind]) -> Optio
     items = other_parts(details, best.kp_id)
     card = Card(
         poster=(details.get("poster") or {}).get("url"),
-        caption=build_caption(details, kind),
-        keyboard=watch_keyboard(best.kp_id, kind, items),
+        caption=build_caption(details, kind) + "\n\n" + watch_url(best.kp_id, kind),
+        parts_text=format_parts(items),
     )
     if complete:
         _cache[key] = monotonic() + CACHE_TTL, card
@@ -353,8 +351,7 @@ async def on_text(m: Message):
     match = KP_LINK.fullmatch(q)
     if match:
         kind = match[1].lower()
-        label = "Сериал" if kind == "series" else "Фильм"
-        await m.answer(f"{label} · КП {match[2]}", reply_markup=watch_keyboard(int(match[2]), kind))
+        await m.answer(watch_url(int(match[2]), kind), disable_web_page_preview=True)
         return
     title, year, hint = parse_title_and_year(q)
     if not title:
@@ -373,13 +370,17 @@ async def on_text(m: Message):
         await m.answer("Не нашёл по API Кинопоиска. Попробуй «Название ГОД».")
         return
 
+    sent_photo = False
     if card.poster and len(card.caption) <= 1024:
         try:
-            await m.answer_photo(photo=card.poster, caption=card.caption, reply_markup=card.keyboard)
-            return
+            await m.answer_photo(photo=card.poster, caption=card.caption)
+            sent_photo = True
         except Exception as exc:
             logger.warning("Не удалось отправить постер: %s", type(exc).__name__)
-    await m.answer(card.caption, reply_markup=card.keyboard, disable_web_page_preview=True)
+    if not sent_photo:
+        await m.answer(card.caption, disable_web_page_preview=True)
+    if card.parts_text:
+        await m.answer(card.parts_text, disable_web_page_preview=True)
 
 
 async def main():
