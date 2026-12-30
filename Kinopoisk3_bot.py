@@ -22,7 +22,7 @@ from typing import Optional, Tuple, List, Literal, Iterable
 import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from dotenv import load_dotenv
 
 # Логи в stdout
@@ -41,7 +41,7 @@ if not KINOPOISK_DEV_TOKEN:
 
 # --------- Константы ---------
 HEADERS_API = {
-    "User-Agent": "Mozilla/5.0 (compatible; Kkino/1.4)",
+    "User-Agent": "Mozilla/5.0 (compatible; Kkino/1.5)",
     "X-API-KEY": KINOPOISK_DEV_TOKEN,
 }
 
@@ -49,7 +49,8 @@ KINOPOISK_SEARCH = "https://api.poiskkino.dev/v1.4/movie/search"
 KINOPOISK_FILTER = "https://api.poiskkino.dev/v1.4/movie"
 KINOPOISK_BY_ID  = "https://api.poiskkino.dev/v1.4/movie/{id}"
 
-WATCH_BASE = "https://kinopoisk.cx"
+# Только у хоста с www есть адресная запись DNS.
+WATCH_BASE = "https://www.kinopoisk.cx"
 KP_LINK = re.compile(
     r"(?:https?://)?(?:www\.)?kinopoisk\.ru/(film|series)/([1-9][0-9]{0,11})/?(?:[?#][^\s]*)?",
     re.IGNORECASE,
@@ -192,32 +193,26 @@ async def api_json(url: str, params: dict) -> Optional[dict]:
 
 async def search_via_kinopoisk(
     title: str, year: Optional[int], hint: Optional[Kind]
-) -> Tuple[Optional[TitleCandidate], List[TitleCandidate], bool]:
-    # Одной выдачи достаточно и для выбора тайтла, и для списка связанных названий.
+) -> Tuple[Optional[TitleCandidate], bool]:
     queries = []
     if year:
         queries.append(api_json(KINOPOISK_FILTER, {"limit": 15, "name": title, "year": year}))
-    queries.append(api_json(KINOPOISK_SEARCH, {"query": title, "limit": 50}))
+    queries.append(api_json(KINOPOISK_SEARCH, {"query": title, "limit": 25}))
     pages = await asyncio.gather(*queries)
-    candidates, related = [], []
+    candidates = []
     complete = True
-    for i, page in enumerate(pages):
+    for page in pages:
         if not page or not isinstance(page.get("docs"), list):
             complete = False
             continue
-        general = i == len(pages) - 1
-        for index, doc in enumerate(page["docs"]):
+        for doc in page["docs"]:
             if not isinstance(doc, dict):
                 continue
             kp_id = doc.get("id") or doc.get("kpId") or doc.get("kinopoiskId")
             if not re.fullmatch(r"[1-9][0-9]{0,11}", str(kp_id)):
                 continue
-            item = score_doc(doc, title, year, hint)
-            if not general or index < 25:
-                candidates.append(item)
-            if general and title in _normalize_title(item.name):
-                related.append(item)
-    return max(candidates, key=lambda x: x.score, default=None), related, complete
+            candidates.append(score_doc(doc, title, year, hint))
+    return max(candidates, key=lambda x: x.score, default=None), complete
 
 
 async def get_min_details(kp_id: int) -> Optional[dict]:
@@ -237,32 +232,30 @@ def _compact_name(name: str) -> str:
     # чтобы список выглядел опрятно в одном сообщении
     return re.sub(r"\s+", " ", (name or "?")).strip()
 
-def select_franchise_from_details(details: dict, main: TitleCandidate,
-                                  related: List[TitleCandidate]) -> List[TitleCandidate]:
-    items = {main.kp_id: main}
+def other_parts(details: dict, main_id: int) -> List[TitleCandidate]:
+    # Совпадение текста в названии не доказывает связь с франшизой.
+    parts = {}
     for doc in details.get("sequelsAndPrequels") or []:
         if not isinstance(doc, dict):
             continue
-        kp_id = str(doc.get("id"))
-        if not re.fullmatch(r"[1-9][0-9]{0,11}", kp_id):
+        key = str(doc.get("id"))
+        if not re.fullmatch(r"[1-9][0-9]{0,11}", key):
             continue
-        name = doc.get("name") or doc.get("alternativeName") or "?"
-        items.setdefault(int(kp_id), TitleCandidate(
-            int(kp_id), _compact_name(name), infer_kind(doc.get("type"), doc),
+        kp_id = int(key)
+        if kp_id == main_id or kp_id in parts:
+            continue
+        name = doc.get("name") or doc.get("alternativeName") or doc.get("enName")
+        if not name or not str(name).strip():
+            continue
+        parts[kp_id] = TitleCandidate(
+            kp_id, _compact_name(str(name)), infer_kind(doc.get("type"), doc),
             _year(doc.get("year")),
-        ))
-    if len(items) == 1:
-        for item in related:
-            # Одноимённые фильмы разных лет сами по себе не образуют франшизу.
-            if _normalize_title(item.name) != _normalize_title(main.name):
-                items.setdefault(item.kp_id, item)
-    if len(items) < 2:
-        return []
-    return sorted(items.values(), key=lambda x: (x.year or 99999, _normalize_title(x.name)))
+        )
+    return sorted(parts.values(), key=lambda x: (x.year or 99999, _normalize_title(x.name)))
 
 
 # ---------- ОТРИСОВКА ----------
-def build_caption(details: dict, kind: Kind, link: str) -> str:
+def build_caption(details: dict, kind: Kind) -> str:
     name = details.get("name") or details.get("alternativeName") or details.get("enName") or "?"
     year = details.get("year")
     rating = (details.get("rating") or {}).get("kp")
@@ -272,33 +265,29 @@ def build_caption(details: dict, kind: Kind, link: str) -> str:
     if year:   lines.append(f"Год: {year}")
     if rating: lines.append(f"Рейтинг KP: {rating}")
     if genres: lines.append(f"Жанры: {genres}")
-    lines.append(f"Смотреть: {link}")
     return "\n".join(lines)
 
-def format_series_list(items: Iterable[TitleCandidate], max_items: int = 15) -> str:
-    lines = ["Серия/франшиза:"]
-    cnt = 0
-    for it in items:
-        link = watch_url(it.kp_id, it.kind)
-        # Строка: "• Название (год): ссылка"
-        if it.year:
-            line = f"• {it.name} ({it.year}): {link}"
-        else:
-            line = f"• {it.name}: {link}"
-        if sum(len(s) + 1 for s in lines) + len(line) > 4000:
+def watch_keyboard(kp_id: int, kind: Kind, parts: Iterable[TitleCandidate] = ()) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="▶ Смотреть", url=watch_url(kp_id, kind))]]
+    for part in parts:
+        if len(rows) >= 15:
             break
-        lines.append(line)
-        cnt += 1
-        if cnt >= max_items:
-            break
-    return "\n".join(lines) if cnt else ""
+        suffix = f" ({part.year})" if part.year else ""
+        name = part.name
+        room = 46 - len(suffix)
+        if len(name) > room:
+            name = name[:room - 1].rstrip() + "…"
+        rows.append([InlineKeyboardButton(
+            text=f"▶ {name}{suffix}", url=watch_url(part.kp_id, part.kind)
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @dataclass(frozen=True)
 class Card:
     poster: Optional[str]
     caption: str
-    series: str
+    keyboard: InlineKeyboardMarkup
 
 
 # В памяти процесса хранятся только готовые карточки, без сообщений и ID чатов.
@@ -319,7 +308,7 @@ async def lookup(title: str, year: Optional[int], hint: Optional[Kind]) -> Optio
             _cache[key] = deadline, card
             return card
 
-    best, related, complete = await search_via_kinopoisk(title, year, hint)
+    best, complete = await search_via_kinopoisk(title, year, hint)
     if not best:
         if not complete:
             raise SearchUnavailable
@@ -334,11 +323,11 @@ async def lookup(title: str, year: Optional[int], hint: Optional[Kind]) -> Optio
     name = details.get("name") or details.get("alternativeName") or details.get("enName") or best.name
     best = replace(best, kind=kind, name=name, year=_year(details.get("year")) or best.year)
     details = dict(details, name=best.name, year=best.year)
-    items = select_franchise_from_details(details, best, related)
+    items = other_parts(details, best.kp_id)
     card = Card(
         poster=(details.get("poster") or {}).get("url"),
-        caption=build_caption(details, kind, watch_url(best.kp_id, kind)),
-        series=format_series_list(items),
+        caption=build_caption(details, kind),
+        keyboard=watch_keyboard(best.kp_id, kind, items),
     )
     if complete:
         _cache[key] = monotonic() + CACHE_TTL, card
@@ -363,7 +352,9 @@ async def on_text(m: Message):
     q = m.text.strip()
     match = KP_LINK.fullmatch(q)
     if match:
-        await m.answer(watch_url(int(match[2]), match[1].lower()), disable_web_page_preview=True)
+        kind = match[1].lower()
+        label = "Сериал" if kind == "series" else "Фильм"
+        await m.answer(f"{label} · КП {match[2]}", reply_markup=watch_keyboard(int(match[2]), kind))
         return
     title, year, hint = parse_title_and_year(q)
     if not title:
@@ -384,13 +375,11 @@ async def on_text(m: Message):
 
     if card.poster and len(card.caption) <= 1024:
         try:
-            await m.answer_photo(photo=card.poster, caption=card.caption)
-        except Exception:
-            await m.answer(card.caption, disable_web_page_preview=True)
-    else:
-        await m.answer(card.caption, disable_web_page_preview=True)
-    if card.series:
-        await m.answer(card.series, disable_web_page_preview=True)
+            await m.answer_photo(photo=card.poster, caption=card.caption, reply_markup=card.keyboard)
+            return
+        except Exception as exc:
+            logger.warning("Не удалось отправить постер: %s", type(exc).__name__)
+    await m.answer(card.caption, reply_markup=card.keyboard, disable_web_page_preview=True)
 
 
 async def main():
