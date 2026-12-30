@@ -1,5 +1,6 @@
 import os
 import logging
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request, Header, HTTPException
@@ -19,7 +20,28 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
 if not WEBHOOK_SECRET:
     raise RuntimeError("WEBHOOK_SECRET не задан в переменных окружения")
 
-app = FastAPI(title="Telegram Bot Webhook")
+# В URL вебхука есть секрет. Скрываем его в журнале uvicorn.
+class WebhookLogFilter(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith("/webhook/"):
+            record.args = (*args[:2], "/webhook/***", *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(WebhookLogFilter())
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        yield
+    finally:
+        await kb.close_api()
+        await kb.bot.session.close()
+
+
+app = FastAPI(title="Telegram Bot Webhook", lifespan=lifespan)
 
 # ---------- HEALTH ----------
 @app.get("/", response_class=PlainTextResponse)
@@ -46,7 +68,7 @@ async def telegram_webhook(
 ):
     # Двойная проверка: секрет в URL и в заголовке
     if secret != WEBHOOK_SECRET or x_telegram_bot_api_secret_token != WEBHOOK_SECRET:
-        log.warning("Forbidden webhook call: url_secret=%s header=%s", secret, x_telegram_bot_api_secret_token)
+        log.warning("Forbidden webhook call")
         raise HTTPException(status_code=403, detail="forbidden")
 
     try:
